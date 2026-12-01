@@ -648,6 +648,18 @@ wheels = [
 ]
 
 [[package]]
+name = "nonebot-adapter-milky"
+version = "1.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nonebot2" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a3/53/6dad74d4ee3768f292979950d6d682667d39d7e671945589ea465dc72e52/nonebot_adapter_milky-1.3.0.tar.gz", hash = "sha256:8a9b41b56f34633e82ddee31aea1831ee313db0e88f3e412f2105b646e3430b0", size = 28336, upload-time = "2026-09-09T01:58:53.915Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/99/32/485cc8cce3f2ff6d7fa659f27079db9b73a6d13b7bdef0eefa80a39aa857/nonebot_adapter_milky-1.3.0-py3-none-any.whl", hash = "sha256:b5e028dfd80a8336fb975fce1cf9c5adf0c71514bb1f9c8af9952d81c0937071", size = 29847, upload-time = "2026-09-09T01:58:52.856Z" },
+]
+
+[[package]]
 name = "nonebot-plugin-alconna"
 version = "0.62.1"
 source = { registry = "https://pypi.org/simple" }
@@ -681,6 +693,7 @@ dependencies = [
 dev = [
     { name = "fastapi" },
     { name = "maturin" },
+    { name = "nonebot-adapter-milky" },
     { name = "nonebug" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -701,6 +714,7 @@ requires-dist = [
 dev = [
     { name = "fastapi", specifier = ">=0.162.2,<1.0.0" },
     { name = "maturin", specifier = ">=1.16.0,<2.0" },
+    { name = "nonebot-adapter-milky", specifier = ">=1.2.0" },
     { name = "nonebug", specifier = ">=0.4.4" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=1.4.1" },

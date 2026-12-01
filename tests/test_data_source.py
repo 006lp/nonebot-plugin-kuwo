@@ -392,3 +392,204 @@ async def test_null_numeric_fields_report_response_errors(
             await request
     finally:
         await data_source.close_http_client()
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "ftp://example.com/song.mp3",
+        "javascript:alert(1)",
+        "",
+    ],
+)
+async def test_get_song_link_rejects_non_http_direct_url(bad_url: str) -> None:
+    data_source = import_data_source_module()
+    payload = deepcopy(TRACK_RESPONSE)
+    payload["data"]["url"] = bad_url
+    respx.get(data_source.TRACK_API_URL).mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+    try:
+        with pytest.raises(data_source.KuwoTrackResponseError, match="schema mismatch"):
+            await data_source.get_song_link("11713652", "2000kflac")
+    finally:
+        await data_source.close_http_client()
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    "bad_cover", ["file:///etc/passwd", "javascript:alert(1)", "not-a-url"]
+)
+async def test_get_song_detail_drops_non_http_cover_url(bad_cover: str) -> None:
+    data_source = import_data_source_module()
+    payload = deepcopy(DETAIL_RESPONSE)
+    payload["songs"][0]["albumPic"] = bad_cover
+    respx.get(data_source.DETAIL_API_URL).mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+    try:
+        detail = await data_source.get_song_detail("320490745")
+        assert detail.cover_url is None
+    finally:
+        await data_source.close_http_client()
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    "unsafe_path",
+    ["../../etc/passwd", "file:///etc/passwd", "120/bad path.jpg"],
+)
+async def test_search_songs_ignores_unsafe_cover_short_path(unsafe_path: str) -> None:
+    data_source = import_data_source_module()
+    payload = deepcopy(SEARCH_RESPONSE)
+    payload["abslist"][0]["web_albumpic_short"] = unsafe_path
+    respx.get(data_source.SEARCH_API_URL).mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+    try:
+        songs = await data_source.search_songs("Morning", 5)
+        assert songs[0].album_cover_url is None
+    finally:
+        await data_source.close_http_client()
+
+
+def test_redact_sign_url_hides_credentials_and_query() -> None:
+    data_source = import_data_source_module()
+
+    assert (
+        data_source.redact_sign_url(
+            "https://user:pass@sign.example.com/card?key=secret"
+        )
+        == "https://***@sign.example.com/card?***"
+    )
+    assert (
+        data_source.redact_sign_url("https://sign.example.com/card")
+        == "https://sign.example.com/card"
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    "response_shape", ["direct", "wrapped_dict", "wrapped_str", "json_str"]
+)
+async def test_sign_milky_music_card_accepts_ark_responses_without_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    response_shape: str,
+) -> None:
+    data_source = import_data_source_module()
+    config_module = import_config_module()
+    sign_url = "https://sign.example.com/music_card/card?key=secret"
+    ark_obj = {
+        "app": "com.tencent.music.lua",
+        "view": "music",
+        "config": {"token": "signed-token"},
+        "meta": {"music": {"title": "Morning", "musicUrl": "http://example.com/a.mp3"}},
+    }
+    if response_shape == "direct":
+        response = httpx.Response(200, json=ark_obj)
+    elif response_shape == "wrapped_dict":
+        response = httpx.Response(200, json={"code": 200, "data": ark_obj})
+    elif response_shape == "wrapped_str":
+        import json
+
+        response = httpx.Response(
+            200, json={"code": 0, "data": json.dumps(ark_obj, ensure_ascii=False)}
+        )
+    else:
+        import json
+
+        response = httpx.Response(200, json=json.dumps(ark_obj, ensure_ascii=False))
+
+    route = respx.post(sign_url).mock(return_value=response)
+
+    async def fail_if_proxy_used(_proxy_url: str):
+        raise AssertionError("sign_milky_music_card must not use KUWO_TRACK_PROXY_URL")
+
+    monkeypatch.setattr(
+        data_source,
+        "get_runtime_config",
+        lambda: config_module.Config(kuwo_track_proxy_url="http://127.0.0.1:7890"),
+    )
+    monkeypatch.setattr(data_source, "get_track_proxy_http_client", fail_if_proxy_used)
+
+    try:
+        signed_json = await data_source.sign_milky_music_card(
+            sign_url=sign_url,
+            url="http://example.com/a.mp3",
+            audio="http://example.com/a.mp3",
+            title="Morning",
+            singer="rionos | Album",
+            image="http://example.com/cover.jpg",
+        )
+        assert route.called
+        import json
+
+        sent_body = json.loads(route.calls.last.request.content)
+        assert sent_body == {
+            "type": "custom",
+            "subtype": "kuwo",
+            "url": "http://example.com/a.mp3",
+            "audio": "http://example.com/a.mp3",
+            "title": "Morning",
+            "singer": "rionos | Album",
+            "image": "http://example.com/cover.jpg",
+        }
+        assert json.loads(signed_json) == ark_obj
+    finally:
+        await data_source.close_http_client()
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    ("kind", "expected_exc"),
+    [
+        ("network", "KuwoTrackNetworkError"),
+        ("http_500", "KuwoTrackNetworkError"),
+        ("empty", "KuwoTrackResponseError"),
+        ("html", "KuwoTrackResponseError"),
+        ("invalid_schema", "KuwoTrackResponseError"),
+        ("oversized", "KuwoTrackResponseError"),
+    ],
+)
+async def test_sign_milky_music_card_reports_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    expected_exc: str,
+) -> None:
+    data_source = import_data_source_module()
+    sign_url = "https://sign.example.com/music_card/card"
+    route = respx.post(sign_url)
+    if kind == "network":
+        route.mock(side_effect=httpx.ConnectError("unreachable"))
+    elif kind == "http_500":
+        route.mock(return_value=httpx.Response(500, text="server error"))
+    elif kind == "empty":
+        route.mock(return_value=httpx.Response(200, content=b""))
+    elif kind == "html":
+        route.mock(return_value=httpx.Response(200, text="<html>error</html>"))
+    elif kind == "invalid_schema":
+        route.mock(return_value=httpx.Response(200, json={"code": 500, "msg": "fail"}))
+    else:
+        monkeypatch.setattr(data_source, "MAX_MUSIC_SIGN_RESPONSE_BYTES", 32)
+        route.mock(
+            return_value=httpx.Response(200, content=b'{"app":"' + b"a" * 64 + b'"}')
+        )
+
+    try:
+        with pytest.raises(getattr(data_source, expected_exc)):
+            await data_source.sign_milky_music_card(
+                sign_url=sign_url,
+                url="http://example.com/a.mp3",
+                audio="http://example.com/a.mp3",
+                title="Morning",
+                singer="rionos",
+            )
+    finally:
+        await data_source.close_http_client()

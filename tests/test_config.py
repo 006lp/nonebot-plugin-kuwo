@@ -161,3 +161,29 @@ def test_config_normalizes_render_custom_font(value, expected) -> None:
     config = config_module.Config(kuwo_render_custom_font=value)
 
     assert config.kuwo_render_custom_font == expected
+
+
+def test_config_accepts_http_milky_music_sign_url() -> None:
+    config_module = import_config_module()
+    config = config_module.Config(
+        kuwo_milky_music_sign_url="  https://sign.example.com/music?key=abc  ",
+    )
+
+    assert config.kuwo_milky_music_sign_url == "https://sign.example.com/music?key=abc"
+
+
+@pytest.mark.parametrize(
+    "value", ["file:///etc/passwd", "ftp://sign.example.com", "not-a-url"]
+)
+def test_config_rejects_non_http_milky_music_sign_url(value: str) -> None:
+    config_module = import_config_module()
+
+    with pytest.raises(ValueError, match="KUWO_MILKY_MUSIC_SIGN_URL"):
+        config_module.Config(kuwo_milky_music_sign_url=value)
+
+
+def test_config_treats_blank_milky_music_sign_url_as_disabled() -> None:
+    config_module = import_config_module()
+    config = config_module.Config(kuwo_milky_music_sign_url="   ")
+
+    assert config.kuwo_milky_music_sign_url is None

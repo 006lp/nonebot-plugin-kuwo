@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -21,19 +23,51 @@ from .data_source import (
     get_http_client,
 )
 from .qmc import decrypt_mflac_file
-from .utils import normalize_musicrid, wait_for_completion
+from .utils import normalize_musicrid, validate_http_url, wait_for_completion
 
 TRACK_FILE_DOWNLOAD_HEADERS = {
     "User-Agent": "Lavf/57.83.100",
     "Accept-Encoding": "identity",
 }
 SUPPORTED_TRACK_FILE_FORMATS = {"mp3", "flac", "aac", "ogg", "wav"}
+ENCRYPTED_TRACK_FILE_TARGETS = {
+    "mflac": "flac",
+    "mgg": "ogg",
+}
 TRACK_CACHE_TEMP_SUFFIX = ".part"
 MAX_TRACK_FILE_BYTES = 512 * 1024 * 1024
 SECONDS_PER_DAY = 24 * 60 * 60
 
 _track_file_operation_lock = asyncio.Lock()
 _track_file_cache_dir: Path | None = None
+_pinned_track_paths: dict[Path, int] = {}
+
+
+@contextmanager
+def pin_track_file(file_path: Path) -> Iterator[Path]:
+    """Keep an in-flight cached track protected from concurrent cache eviction."""
+    resolved = file_path.resolve()
+    _pinned_track_paths[resolved] = _pinned_track_paths.get(resolved, 0) + 1
+    try:
+        yield resolved
+    finally:
+        remaining = _pinned_track_paths.get(resolved, 0) - 1
+        if remaining > 0:
+            _pinned_track_paths[resolved] = remaining
+        else:
+            _pinned_track_paths.pop(resolved, None)
+
+
+def _is_non_empty_file(file_path: Path) -> bool:
+    try:
+        return file_path.is_file() and file_path.stat().st_size > 0
+    except OSError as exc:
+        logger.debug(
+            "Failed to inspect cached kuwo track file: path={}, error={}",
+            str(file_path),
+            str(exc),
+        )
+        return False
 
 
 def get_track_file_cache_dir() -> Path:
@@ -103,7 +137,7 @@ def _cleanup_track_file_cache(
     if retention_days <= 0 and max_size_mb <= 0:
         return
 
-    keep = {path.resolve() for path in keep_paths or set()}
+    keep = {path.resolve() for path in keep_paths or set()} | set(_pinned_track_paths)
     kept_size = 0
     candidates: list[tuple[Path, int, float]] = []
     expire_before = (
@@ -246,20 +280,27 @@ async def download_track_file(
         raise KuwoTrackResponseError("invalid track file rid") from exc
     if not isinstance(bitrate, int) or bitrate < 0:
         raise KuwoTrackResponseError("invalid track file bitrate")
+    try:
+        direct_url = validate_http_url(direct_url)
+    except ValueError as exc:
+        raise KuwoTrackResponseError("invalid track file url") from exc
 
     async with _track_file_operation_lock:
         extension = resolve_track_file_extension(direct_url, format_name)
-        track_file_cache_dir = initialize_track_cache_dir().resolve()
+        try:
+            track_file_cache_dir = initialize_track_cache_dir().resolve()
+        except OSError as exc:
+            raise KuwoTrackResponseError("track cache directory unavailable") from exc
 
-        if extension == "mflac":
+        if decrypted_extension := ENCRYPTED_TRACK_FILE_TARGETS.get(extension):
             if not ekey:
                 raise KuwoTrackResponseError("track file ekey is missing")
 
             encrypted_path = _track_cache_path(
-                track_file_cache_dir, f"{rid}_{bitrate}.mflac"
+                track_file_cache_dir, f"{rid}_{bitrate}.{extension}"
             )
             decrypted_path = _track_cache_path(
-                track_file_cache_dir, f"{rid}_{bitrate}.flac"
+                track_file_cache_dir, f"{rid}_{bitrate}.{decrypted_extension}"
             )
             decrypted_temp_path = _get_track_file_temp_path(decrypted_path)
             _cleanup_track_file_cache(
@@ -267,8 +308,11 @@ async def download_track_file(
                 keep_paths={encrypted_path, decrypted_path},
             )
 
-            if decrypted_path.is_file() and decrypted_path.stat().st_size > 0:
-                encrypted_path.unlink(missing_ok=True)
+            if _is_non_empty_file(decrypted_path):
+                if encrypted_path.exists():
+                    _delete_track_cache_path(
+                        encrypted_path, "stale encrypted intermediate file"
+                    )
                 _touch_track_cache_path(decrypted_path)
                 logger.info(
                     "Reusing cached decrypted kuwo track file: rid={}, path={}",
@@ -277,7 +321,7 @@ async def download_track_file(
                 )
                 return decrypted_path
 
-            if not encrypted_path.is_file() or encrypted_path.stat().st_size <= 0:
+            if not _is_non_empty_file(encrypted_path):
                 logger.info(
                     "Downloading encrypted kuwo track file: rid={}, format={}, path={}",
                     rid,
@@ -286,7 +330,10 @@ async def download_track_file(
                 )
                 await _download_file_to_path(direct_url, encrypted_path)
 
-            decrypted_temp_path.unlink(missing_ok=True)
+            try:
+                decrypted_temp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                raise KuwoTrackResponseError("track file temp cleanup failed") from exc
             try:
                 await wait_for_completion(
                     asyncio.to_thread(
@@ -297,19 +344,27 @@ async def download_track_file(
                 _delete_track_cache_path(decrypted_temp_path, "cancelled decrypt")
                 raise
             except (OSError, ValueError) as exc:
-                decrypted_temp_path.unlink(missing_ok=True)
+                _delete_track_cache_path(decrypted_temp_path, "failed decrypt")
                 raise KuwoTrackResponseError("track file decrypt failed") from exc
 
-            if decrypted_temp_path.stat().st_size <= 0:
-                decrypted_temp_path.unlink(missing_ok=True)
+            try:
+                decrypted_size = decrypted_temp_path.stat().st_size
+            except OSError as exc:
+                _delete_track_cache_path(decrypted_temp_path, "unreadable decrypt")
+                raise KuwoTrackResponseError("track file decrypt failed") from exc
+
+            if decrypted_size <= 0:
+                _delete_track_cache_path(decrypted_temp_path, "empty decrypt")
                 raise KuwoTrackResponseError("track file decrypt is empty")
 
             try:
                 decrypted_temp_path.replace(decrypted_path)
             except OSError as exc:
-                decrypted_temp_path.unlink(missing_ok=True)
+                _delete_track_cache_path(decrypted_temp_path, "failed finalize")
                 raise KuwoTrackResponseError("track file finalize failed") from exc
-            encrypted_path.unlink(missing_ok=True)
+
+            if encrypted_path.exists():
+                _delete_track_cache_path(encrypted_path, "decrypted intermediate file")
             _cleanup_track_file_cache(
                 track_file_cache_dir,
                 keep_paths={decrypted_path},
@@ -323,7 +378,7 @@ async def download_track_file(
             track_file_cache_dir, f"{rid}_{bitrate}.{extension}"
         )
         _cleanup_track_file_cache(track_file_cache_dir, keep_paths={file_path})
-        if file_path.is_file() and file_path.stat().st_size > 0:
+        if _is_non_empty_file(file_path):
             _touch_track_cache_path(file_path)
             logger.info(
                 "Reusing cached kuwo track file: rid={}, path={}",

@@ -53,6 +53,22 @@ def _normalize_enum_input(value: Any) -> Any:
     return value
 
 
+def _validate_optional_http_url(value: object, *, error_message: str) -> object:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return value
+
+    normalized = value.strip()
+    if not normalized:
+        return None
+
+    parsed = urlparse(normalized)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(error_message)
+    return normalized
+
+
 class Config(BaseModel):
     kuwo_search_limit: int = Field(default=5, ge=1, le=10)
     kuwo_list_render_mode: ListRenderMode = ListRenderMode.TEXT
@@ -61,6 +77,7 @@ class Config(BaseModel):
     kuwo_track_cache_retention_days: int = Field(default=1, ge=0)
     kuwo_track_cache_max_size_mb: int = Field(default=1024, ge=0)
     kuwo_track_proxy_url: str | None = None
+    kuwo_milky_music_sign_url: str | None = None
     kuwo_render_custom_font: str | None = None
 
     @model_validator(mode="before")
@@ -89,19 +106,18 @@ class Config(BaseModel):
     @field_validator("kuwo_track_proxy_url", mode="before")
     @classmethod
     def normalize_track_proxy_url(cls, value: object) -> object:
-        if value is None:
-            return None
-        if not isinstance(value, str):
-            return value
+        return _validate_optional_http_url(
+            value,
+            error_message="KUWO_TRACK_PROXY_URL must be an HTTP/HTTPS proxy URL",
+        )
 
-        proxy_url = value.strip()
-        if not proxy_url:
-            return None
-
-        parsed = urlparse(proxy_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("KUWO_TRACK_PROXY_URL must be an HTTP/HTTPS proxy URL")
-        return proxy_url
+    @field_validator("kuwo_milky_music_sign_url", mode="before")
+    @classmethod
+    def normalize_milky_music_sign_url(cls, value: object) -> object:
+        return _validate_optional_http_url(
+            value,
+            error_message="KUWO_MILKY_MUSIC_SIGN_URL must be an HTTP/HTTPS URL",
+        )
 
     @field_validator("kuwo_render_custom_font", mode="before")
     @classmethod

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- 新增 Milky 协议（`nonebot-adapter-milky`）Alconna 兼容支持，运行时保持零适配器强依赖：
+  - 新增可选配置 `KUWO_MILKY_MUSIC_SIGN_URL`（兼容 NapCat / LLBot 通用 `musicSignUrl` POST JSON 规范，不内置第三方地址、不走 `KUWO_TRACK_PROXY_URL`，并对日志中的凭据和查询参数脱敏）
+  - 通过插件私有 Alconna `MilkyLightApp` 消息段与 `@custom_handler` 惰性导出 Milky `light_app` 音乐卡片，不污染全局 `MusicShare` 导出器
+  - Milky 下未配置签名服务、签名接口异常、适配器缺少 `light_app` 或协议端发送 `light_app` 失败时，自动记录警告并降级为 `text` 图文输出，避免回退发送 `[musicshare]`
+  - `record` 与 `file` 沿用 Alconna 原生 `MilkyMessageExporter` 路径（`Voice(url=...)` 与 `File(path=..., name=...)`），并在文档中说明 `file://` 同机/共享挂载前提
+- 安全与稳定性修复：
+  - 为歌曲直链与封面 URL 增加严格的 `http://` / `https://` Scheme 校验（拦截非 HTTP(S) 直链并丢弃非 HTTP(S) 封面或异常相对路径），防止明文上游异常或篡改导致向协议端注入 `file://` URI
+  - 补齐 `files.py` 中 `.mgg -> .ogg` 解密分支，与 `SPEC.md` 保持一致
+  - 为 `file` 模式发送期间增加缓存文件引用计数 Pin 保护（`pin_track_file`），防止并发缓存清理误删正在上传的文件；并统一收敛缓存与解密路径的 `OSError` 异常处理
+- 开发依赖组新增 `nonebot-adapter-milky>=1.2.0`，补充真实 `MilkyMessageExporter` 端到端回归测试与安全/缓存回归测试
+
 ## 0.3.3 - 2026-11-10
 
 - 为所有命令增加 `-m/--mode` 参数，允许单次命令临时切换输出方式，不修改全局配置；不传参数时沿用原有默认模式

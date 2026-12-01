@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from arclet.alconna import Alconna, Args, Arparma, MultiVar, Option
 from nonebot import get_driver, logger, require
+from nonebot.exception import MatcherException
+from nonebot.matcher import current_bot
 from nonebot.plugin import PluginMetadata, inherit_supported_adapters
 
 require("nonebot_plugin_alconna")
 
 from nonebot_plugin_alconna import on_alconna
-from nonebot_plugin_alconna.uniseg import UniMessage
+from nonebot_plugin_alconna.uniseg import FallbackStrategy, SupportAdapter, UniMessage
 
 from .config import (
     Config,
@@ -30,11 +33,18 @@ from .data_source import (
     get_song_media,
     initialize_http_client,
     search_songs,
+    sign_milky_music_card,
 )
-from .files import download_track_file
+from .files import download_track_file, pin_track_file
 from .models import KuwoTrackResource
 from .render import get_render_config_dir, render_search_results
-from .utils import build_track_message, join_keyword_parts, normalize_musicrid
+from .utils import (
+    build_milky_light_app_message,
+    build_track_message,
+    format_track_card_content,
+    join_keyword_parts,
+    normalize_musicrid,
+)
 
 __plugin_meta__ = PluginMetadata(
     name="酷我音乐",
@@ -136,7 +146,35 @@ def _resolve_command_quality(
     return quality
 
 
-async def _build_track_message(
+def _is_milky_bot() -> bool:
+    active_bot = current_bot.get(None)
+    if active_bot is None:
+        return False
+    return active_bot.adapter.get_name() == SupportAdapter.milky
+
+
+def _resolve_effective_track_mode(
+    *,
+    command_name: str,
+    render_mode: TrackRenderMode,
+    is_milky: bool,
+    config: Config,
+) -> TrackRenderMode:
+    if (
+        render_mode is TrackRenderMode.CARD
+        and is_milky
+        and not config.kuwo_milky_music_sign_url
+    ):
+        logger.warning(
+            "Milky card mode requires KUWO_MILKY_MUSIC_SIGN_URL; "
+            "falling back to text mode: command={}",
+            command_name,
+        )
+        return TrackRenderMode.TEXT
+    return render_mode
+
+
+async def _prepare_track_message(
     *,
     render_mode: TrackRenderMode,
     media: KuwoTrackResource,
@@ -144,7 +182,7 @@ async def _build_track_message(
     title: str | None = None,
     artist: str | None = None,
     album: str | None = None,
-) -> str | UniMessage:
+) -> tuple[str | UniMessage, Path | None]:
     local_file_path: Path | None = None
     if render_mode is TrackRenderMode.FILE:
         local_file_path = await download_track_file(
@@ -155,7 +193,7 @@ async def _build_track_message(
             ekey=media.ekey,
         )
 
-    return build_track_message(
+    message = build_track_message(
         render_mode=render_mode,
         rid=media.rid,
         quality=quality,
@@ -169,6 +207,117 @@ async def _build_track_message(
         artist=artist,
         album=album,
     )
+    return message, local_file_path
+
+
+async def _finish_milky_card_or_fallback(
+    *,
+    matcher: Any,
+    command_name: str,
+    sign_url: str,
+    media: KuwoTrackResource,
+    quality: KuwoQuality,
+    title: str | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+) -> None:
+    fallback_message = build_track_message(
+        render_mode=TrackRenderMode.TEXT,
+        rid=media.rid,
+        quality=quality,
+        bitrate=media.bitrate,
+        duration=media.duration,
+        direct_url=media.direct_url,
+        ekey=media.ekey,
+        cover_url=media.cover_url,
+        title=title,
+        artist=artist,
+        album=album,
+    )
+    card_title = title or f"歌曲 ID {media.rid}"
+    card_singer = format_track_card_content(
+        artist=artist,
+        album=album,
+        bitrate=media.bitrate,
+        duration=media.duration,
+    )
+    try:
+        signed_json = await sign_milky_music_card(
+            sign_url=sign_url,
+            url=media.direct_url,
+            audio=media.direct_url,
+            title=card_title,
+            singer=card_singer,
+            image=media.cover_url,
+        )
+    except KuwoTrackError as exc:
+        logger.opt(exception=exc).warning(
+            "Milky music card signing failed; falling back to text mode: "
+            "command={}, rid={}",
+            command_name,
+            media.rid,
+        )
+        await matcher.finish(fallback_message)
+
+    card_message = build_milky_light_app_message(signed_json)
+    try:
+        await matcher.send(card_message, fallback=FallbackStrategy.forbid)
+    except MatcherException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.opt(exception=exc).warning(
+            "Milky light_app send failed; falling back to text mode: "
+            "command={}, rid={}",
+            command_name,
+            media.rid,
+        )
+        await matcher.finish(fallback_message)
+    await matcher.finish()
+
+
+async def _deliver_track_response(
+    *,
+    matcher: Any,
+    command_name: str,
+    render_mode: TrackRenderMode,
+    is_milky: bool,
+    config: Config,
+    media: KuwoTrackResource,
+    quality: KuwoQuality,
+    title: str | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+) -> None:
+    if (
+        render_mode is TrackRenderMode.CARD
+        and is_milky
+        and config.kuwo_milky_music_sign_url
+    ):
+        await _finish_milky_card_or_fallback(
+            matcher=matcher,
+            command_name=command_name,
+            sign_url=config.kuwo_milky_music_sign_url,
+            media=media,
+            quality=quality,
+            title=title,
+            artist=artist,
+            album=album,
+        )
+        return
+
+    message, local_file_path = await _prepare_track_message(
+        render_mode=render_mode,
+        media=media,
+        quality=quality,
+        title=title,
+        artist=artist,
+        album=album,
+    )
+    if local_file_path is not None:
+        with pin_track_file(local_file_path):
+            await matcher.finish(message)
+        return
+    await matcher.finish(message)
 
 
 @kwsearch.handle()
@@ -240,10 +389,18 @@ async def handle_kw(arp: Arparma) -> None:
     except ValueError:
         await kw.finish("单曲输出支持：text、card、record、file")
 
+    is_milky = _is_milky_bot()
+    effective_mode = _resolve_effective_track_mode(
+        command_name="kw",
+        render_mode=render_mode,
+        is_milky=is_milky,
+        config=config,
+    )
+
     try:
         quality = _resolve_command_quality(
             command_name="kw",
-            render_mode=render_mode,
+            render_mode=effective_mode,
             requested_quality=arp.all_matched_args.get("quality"),
             default_quality=config.kuwo_default_quality,
         )
@@ -251,7 +408,9 @@ async def handle_kw(arp: Arparma) -> None:
         await kw.finish("请输入正确的音质参数")
 
     logger.info(
-        "Received kw command: keyword={}, render_mode={}", keyword, render_mode.value
+        "Received kw command: keyword={}, render_mode={}",
+        keyword,
+        effective_mode.value,
     )
 
     try:
@@ -292,8 +451,12 @@ async def handle_kw(arp: Arparma) -> None:
                 song.song_id,
                 media.cover_url,
             )
-        message = await _build_track_message(
-            render_mode=render_mode,
+        await _deliver_track_response(
+            matcher=kw,
+            command_name="kw",
+            render_mode=effective_mode,
+            is_milky=is_milky,
+            config=config,
             media=media,
             quality=quality,
             title=song.name,
@@ -310,11 +473,9 @@ async def handle_kw(arp: Arparma) -> None:
         )
         await kw.finish(
             "下载歌曲文件失败"
-            if render_mode is TrackRenderMode.FILE
+            if effective_mode is TrackRenderMode.FILE
             else "获取播放链接失败"
         )
-
-    await kw.finish(message)
 
 
 @kwid.handle()
@@ -336,16 +497,24 @@ async def handle_kwid(arp: Arparma) -> None:
     except ValueError:
         await kwid.finish("单曲输出支持：text、card、record、file")
 
+    is_milky = _is_milky_bot()
+    effective_mode = _resolve_effective_track_mode(
+        command_name="kwid",
+        render_mode=render_mode,
+        is_milky=is_milky,
+        config=config,
+    )
+
     logger.debug(
         "Received kwid command: raw_rid={}, rid={}, render_mode={}",
         raw_rid,
         rid,
-        render_mode.value,
+        effective_mode.value,
     )
     try:
         quality = _resolve_command_quality(
             command_name="kwid",
-            render_mode=render_mode,
+            render_mode=effective_mode,
             requested_quality=arp.all_matched_args.get("quality"),
             default_quality=config.kuwo_default_quality,
         )
@@ -354,8 +523,12 @@ async def handle_kwid(arp: Arparma) -> None:
 
     try:
         media = await get_song_detailed_media(rid, get_quality_bitrate(quality))
-        message = await _build_track_message(
-            render_mode=render_mode,
+        await _deliver_track_response(
+            matcher=kwid,
+            command_name="kwid",
+            render_mode=effective_mode,
+            is_milky=is_milky,
+            config=config,
             media=media,
             quality=quality,
             title=media.title,
@@ -372,8 +545,6 @@ async def handle_kwid(arp: Arparma) -> None:
         )
         await kwid.finish(
             "下载歌曲文件失败"
-            if render_mode is TrackRenderMode.FILE
+            if effective_mode is TrackRenderMode.FILE
             else "获取歌曲信息失败"
         )
-
-    await kwid.finish(message)

@@ -4,15 +4,30 @@ import asyncio
 import json
 import re
 from collections.abc import Coroutine, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 from nonebot import logger
+from nonebot.adapters import Bot
 from nonebot_plugin_alconna.builtins.uniseg.music_share import (
     MusicShare,
     MusicShareKind,
 )
-from nonebot_plugin_alconna.uniseg import File, Image, Text, UniMessage, Voice
+from nonebot_plugin_alconna.uniseg import (
+    FallbackStrategy,
+    File,
+    Image,
+    Segment,
+    SerializeFailed,
+    SupportAdapter,
+    Text,
+    UniMessage,
+    Voice,
+    custom_handler,
+)
+from nonebot_plugin_alconna.uniseg.exporter import MessageExporter
 
 from .config import KuwoQuality, TrackRenderMode
 
@@ -57,6 +72,70 @@ def format_search_result_line(index: int, song_id: str, name: str, artist: str) 
 
 def strip_url_query(url: str) -> str:
     return url.split("?", maxsplit=1)[0]
+
+
+def validate_http_url(value: str) -> str:
+    normalized = value.strip()
+    parsed = urlparse(normalized)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"unsupported http url: {value}")
+    return normalized
+
+
+def sanitize_optional_http_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip()
+    if not normalized:
+        return None
+    try:
+        return validate_http_url(normalized)
+    except ValueError:
+        logger.warning("Ignoring non-HTTP(S) URL: {}", normalized)
+        return None
+
+
+def redact_url_for_log(url: str, *, redact_query: bool = False) -> str:
+    parsed = urlparse(url)
+    redacted = url
+    if parsed.username or parsed.password:
+        host = parsed.netloc.rsplit("@", maxsplit=1)[-1]
+        redacted = redacted.replace(parsed.netloc, f"***@{host}", 1)
+    if redact_query and parsed.query:
+        base, _, _ = redacted.partition("?")
+        redacted = f"{base}?***"
+    return redacted
+
+
+@dataclass
+class MilkyLightApp(Segment):
+    """Plugin-scoped Milky light_app segment to avoid mutating global MusicShare."""
+
+    json_payload: str
+
+
+@custom_handler(MilkyLightApp)
+async def _export_milky_light_app(
+    exporter: MessageExporter,
+    seg: MilkyLightApp,
+    bot: Bot | None,
+    fallback: bool | FallbackStrategy,
+):
+    if exporter.get_adapter() is SupportAdapter.milky:
+        from nonebot.adapters.milky.message import MessageSegment
+
+        light_app = getattr(MessageSegment, "light_app", None)
+        if light_app is None:
+            raise SerializeFailed(
+                "Current nonebot-adapter-milky does not support light_app "
+                "(requires >=1.2.0)"
+            )
+        return light_app(seg.json_payload)
+    return None
+
+
+def build_milky_light_app_message(json_payload: str) -> UniMessage:
+    return UniMessage([MilkyLightApp(json_payload=json_payload)])
 
 
 def _strip_audio_suffix(value: str) -> str:
@@ -144,6 +223,9 @@ def build_track_message(
     artist: str | None = None,
     album: str | None = None,
 ) -> str | UniMessage:
+    safe_direct_url = validate_http_url(direct_url)
+    safe_cover_url = sanitize_optional_http_url(cover_url)
+
     if render_mode is TrackRenderMode.FILE:
         if not local_file_path:
             raise ValueError("local_file_path is required for file mode")
@@ -158,13 +240,13 @@ def build_track_message(
         return UniMessage([File(path=file_path, name=file_name)])
 
     if render_mode is TrackRenderMode.RECORD:
-        return UniMessage([Voice(url=direct_url)])
+        return UniMessage([Voice(url=safe_direct_url)])
 
     if render_mode is TrackRenderMode.CARD:
         card = MusicShare(
             kind=MusicShareKind.KuwoMusic,
-            url=direct_url,
-            audio=direct_url,
+            url=safe_direct_url,
+            audio=safe_direct_url,
             title=title or f"歌曲 ID {rid}",
             content=format_track_card_content(
                 artist=artist,
@@ -172,7 +254,7 @@ def build_track_message(
                 bitrate=bitrate,
                 duration=duration,
             ),
-            thumbnail=cover_url,
+            thumbnail=safe_cover_url,
         )
         logger.debug(
             "Music card payload before protocol signing: rid={}, quality={}, "
@@ -191,12 +273,12 @@ def build_track_message(
         rid=rid,
         bitrate=bitrate,
         duration=duration,
-        direct_url=direct_url,
+        direct_url=safe_direct_url,
         ekey=ekey,
         title=title,
         artist=artist,
         album=album,
     )
-    if not cover_url:
+    if not safe_cover_url:
         return text
-    return UniMessage([Image(url=cover_url), Text(f"\n{text}")])
+    return UniMessage([Image(url=safe_cover_url), Text(f"\n{text}")])

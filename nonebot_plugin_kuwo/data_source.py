@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 import string
-from urllib.parse import urlparse
 
 import httpx
 from nonebot import logger
@@ -21,6 +21,7 @@ from .models import (
     KuwoTrackLinkResponse,
     KuwoTrackResource,
 )
+from .utils import redact_url_for_log
 
 SEARCH_API_URL = "http://search.kuwo.cn/r.s"
 TRACK_API_URL = "https://changenotice.kuwo.cn/mobi.s"
@@ -28,6 +29,7 @@ DETAIL_API_URL = "http://musicpay.kuwo.cn/music.pay"
 DEFAULT_TIMEOUT = httpx.Timeout(10.0, connect=10.0)
 TRACK_USER_ALPHABET = string.ascii_lowercase + string.digits
 TRACK_USER_LENGTH = 16
+MAX_MUSIC_SIGN_RESPONSE_BYTES = 256 * 1024
 
 _client: httpx.AsyncClient | None = None
 _track_proxy_client: httpx.AsyncClient | None = None
@@ -74,12 +76,11 @@ async def get_http_client() -> httpx.AsyncClient:
 
 
 def redact_proxy_url(proxy_url: str) -> str:
-    parsed = urlparse(proxy_url)
-    if not parsed.username and not parsed.password:
-        return proxy_url
+    return redact_url_for_log(proxy_url)
 
-    host = parsed.netloc.rsplit("@", maxsplit=1)[-1]
-    return proxy_url.replace(parsed.netloc, f"***@{host}", 1)
+
+def redact_sign_url(sign_url: str) -> str:
+    return redact_url_for_log(sign_url, redact_query=True)
 
 
 async def get_track_proxy_http_client(proxy_url: str) -> httpx.AsyncClient:
@@ -328,3 +329,106 @@ async def get_song_cover(rid: str) -> str | None:
         detail.cover_url,
     )
     return detail.cover_url
+
+
+def _is_valid_ark_object(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    app = value.get("app")
+    if isinstance(app, str) and app.strip():
+        return True
+    meta = value.get("meta")
+    view = value.get("view")
+    return (
+        isinstance(meta, dict)
+        and bool(meta)
+        and isinstance(view, str)
+        and bool(view.strip())
+    )
+
+
+def _extract_signed_light_app_json(payload: object) -> str:
+    candidate = payload
+    if (
+        isinstance(candidate, dict)
+        and not _is_valid_ark_object(candidate)
+        and "data" in candidate
+    ):
+        candidate = candidate["data"]
+    if isinstance(candidate, str):
+        text = candidate.strip()
+        if not text:
+            raise KuwoTrackResponseError("music card sign response is empty")
+        try:
+            candidate = json.loads(text)
+        except ValueError as exc:
+            raise KuwoTrackResponseError(
+                "music card sign response data is not valid json"
+            ) from exc
+    if not _is_valid_ark_object(candidate):
+        raise KuwoTrackResponseError("music card sign response is not a valid ark json")
+    return json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+
+
+async def sign_milky_music_card(
+    *,
+    sign_url: str,
+    url: str,
+    audio: str,
+    title: str,
+    singer: str,
+    image: str | None = None,
+) -> str:
+    client = await get_http_client()
+    request_payload: dict[str, str] = {
+        "type": "custom",
+        "subtype": "kuwo",
+        "url": url,
+        "audio": audio,
+        "title": title,
+        "singer": singer,
+    }
+    if image:
+        request_payload["image"] = image
+
+    redacted_url = redact_sign_url(sign_url)
+    logger.debug(
+        "Requesting milky music card sign api: sign_url={}, title={}, singer={}",
+        redacted_url,
+        title,
+        singer,
+    )
+    try:
+        async with client.stream(
+            "POST",
+            sign_url,
+            json=request_payload,
+        ) as response:
+            response.raise_for_status()
+            raw = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=16 * 1024):
+                if len(raw) + len(chunk) > MAX_MUSIC_SIGN_RESPONSE_BYTES:
+                    raise KuwoTrackResponseError(
+                        "music card sign response exceeds the 256 KiB limit"
+                    )
+                raw.extend(chunk)
+    except httpx.HTTPError as exc:
+        raise KuwoTrackNetworkError("music card sign request failed") from exc
+
+    if not raw:
+        raise KuwoTrackResponseError("music card sign response is empty")
+
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise KuwoTrackResponseError(
+            "music card sign response is not valid json"
+        ) from exc
+
+    signed_json = _extract_signed_light_app_json(decoded)
+    logger.debug(
+        "Milky music card signed successfully: sign_url={}, payload_length={}",
+        redacted_url,
+        len(signed_json),
+    )
+    return signed_json

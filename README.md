@@ -8,7 +8,7 @@
 
 [![LICENSE](https://img.shields.io/badge/license-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.html)
 [![python](https://img.shields.io/badge/python-3.10+-blue.svg?logo=python&logoColor=white)](https://www.python.org)
-[![Adapters](https://img.shields.io/badge/Adapters-OneBot%20v11%20%2F%20NapCat-blue)](#-支持适配器)
+[![Adapters](https://img.shields.io/badge/Adapters-OneBot%20v11%20%7C%20Milky-blue)](#-milky-协议说明)
 <br/>
 
 [![uv](https://img.shields.io/badge/package%20manager-uv-black?logo=uv)](https://github.com/astral-sh/uv)
@@ -17,7 +17,7 @@
 
 </div>
 
-基于 NoneBot2 的酷我音乐插件，面向 NapCat / OneBot V11 使用场景，提供搜索、直链、音乐卡片、语音和文件发送能力。
+基于 NoneBot2 与 Alconna 的酷我音乐插件，面向 NapCat / OneBot V11 与 Milky 协议使用场景，提供搜索、直链、音乐卡片、语音和文件发送能力。
 
 > [!WARNING]
 > **Breaking Changes（自 0.3.0 起）**
@@ -97,6 +97,7 @@ KUWO_LIST_RENDER_MODE=text
 KUWO_TRACK_RENDER_MODE=text
 KUWO_DEFAULT_QUALITY=standard
 # KUWO_TRACK_PROXY_URL=http://127.0.0.1:7890
+# KUWO_MILKY_MUSIC_SIGN_URL=https://sign.example.com/music_card/card
 KUWO_TRACK_CACHE_RETENTION_DAYS=1
 KUWO_TRACK_CACHE_MAX_SIZE_MB=1024
 # KUWO_RENDER_CUSTOM_FONT=MyFont.ttf
@@ -115,6 +116,7 @@ KUWO_TRACK_CACHE_MAX_SIZE_MB=1024
 | `KUWO_TRACK_RENDER_MODE` | `text` | 默认单曲输出模式，支持 `text` / `card` / `record` / `file` |
 | `KUWO_DEFAULT_QUALITY` | `standard` | 默认音质 |
 | `KUWO_TRACK_PROXY_URL` | 未配置 | 由于版权相关问题，海外用户请求歌曲直链时需要使用境内 HTTP/HTTPS 代理，例如 `http://user:pass@127.0.0.1:7890` |
+| `KUWO_MILKY_MUSIC_SIGN_URL` | 未配置 | 可选的 Milky 音乐卡片外部签名服务地址（兼容 NapCat / LLBot `musicSignUrl` POST JSON 规范），用于签发 `light_app` Ark JSON；未配置或签名/发送失败时自动降级为图文（`text`）输出 |
 | `KUWO_TRACK_CACHE_RETENTION_DAYS` | `1` | 文件缓存保留天数，`0` 表示关闭按天清理 |
 | `KUWO_TRACK_CACHE_MAX_SIZE_MB` | `1024` | 文件缓存总大小上限，`0` 表示关闭按大小清理 |
 | `KUWO_RENDER_CUSTOM_FONT` | 未配置 | 插件配置目录中的字体文件名，例如 `MyFont.ttf`，优先于系统字体 |
@@ -147,8 +149,10 @@ KUWO_TRACK_CACHE_MAX_SIZE_MB=1024
 - `record` 模式强制回落到 `standard`
 - `card` 模式音质上限固定为 `lossless`
 - `KUWO_TRACK_CACHE_MAX_SIZE_MB` 小于 `600` 时仅记录警告，不阻止启动
-- `KUWO_TRACK_PROXY_URL` 只代理歌曲直链接口，不代理搜索、封面、详情和文件下载
+- `KUWO_TRACK_PROXY_URL` 只代理歌曲直链接口，不代理搜索、封面、详情、文件下载和 Milky 音乐卡片签名请求
+- `KUWO_MILKY_MUSIC_SIGN_URL` 仅用于 Milky 协议的 `card` 模式，插件不内置任何第三方签名地址，也不在本地计算签名；日志中会对 URL 凭据与查询参数脱敏
 - 歌曲直链接口使用 `https://changenotice.kuwo.cn/mobi.s`，沿用 `rid` / `br` 等请求参数
+- 所有远程返回的直链与封面 URL 均要求为 `http://` 或 `https://`，防止向协议端注入 `file://` 等非预期 URI
 
 ## 使用
 
@@ -197,10 +201,23 @@ KUWO_TRACK_CACHE_MAX_SIZE_MB=1024
   - 始终使用 `standard`
 - `file`
   - 下载到本地缓存后发送文件段
-  - `.mflac` 会先解密成可播放的 `.flac`
+  - `.mflac` 会先解密成可播放的 `.flac`，`.mgg` 会先解密成可播放的 `.ogg`
   - 上传文件名使用 `[quality]歌曲名 - 歌手.扩展名`，`quality` 为最终生效音质，例如 `[lossless]Summer - rionos.flac`
 
-## 文件缓存与 `.mflac`
+### Milky 协议说明
+
+插件通过 `nonebot-plugin-alconna` 的 `uniseg` 支持 Milky 协议（需用户侧安装并启用 `nonebot-adapter-milky`；使用 `light_app` 音乐卡片时需 `nonebot-adapter-milky>=1.2.0` 及支持 Milky v1.2+ 的协议端），插件本体不强依赖具体适配器：
+
+- **`text` / `image`**：搜索图片列表以 `base64://` 发送，单曲封面以 HTTP(S) `uri` 发送。
+- **`record`**：与 OneBot V11 一致，强制使用 `standard`（`128kmp3`）并将直链作为 `record` 段发送，由协议端转码为 SILK。
+- **`file`**：通过 Alconna 导出为本地 `file://` URI 并调用 `upload_group_file` / `upload_private_file`，**需要 NoneBot 与 Milky 协议端部署在同一宿主机或共享一致的缓存目录挂载路径**。
+- **`card`（`light_app` 音乐卡片）**：
+  - Milky 协议（v1.0–v1.3）不提供原生 `music` 消息段，也不在协议端内置音乐签名；v1.2+ 仅提供通用 `light_app` 小程序消息段透传已签名的 QQ Ark JSON。
+  - **未配置 `KUWO_MILKY_MUSIC_SIGN_URL` 时**：自动记录警告并降级为 `text` 图文输出（且不会额外将音质压低到 `lossless`），避免 Alconna 回退发送无意义的 `[musicshare]`。
+  - **配置 `KUWO_MILKY_MUSIC_SIGN_URL` 后**：按 NapCat / LLBot `musicSignUrl` 规范发送 `POST` JSON（`type="custom"`、`subtype="kuwo"`、`url`、`audio`、`title`、`singer`、`image`），兼容直接返回 Ark JSON 或 `data` 字段包装；签名后通过插件私有 Alconna 扩展导出为 Milky `light_app` 发送（不污染全局 `MusicShare` 导出器）。
+  - 若签名接口异常、返回非法 JSON、适配器版本过低不支持 `light_app` 或协议端发送 `light_app` 失败，均会自动记录警告并回退为 `text` 图文输出。
+
+## 文件缓存与加密格式（`.mflac` / `.mgg`）
 
 `file` 模式使用 `nonebot-plugin-localstore` 的插件缓存目录，并在其下维护 `tracks/` 子目录。
 
@@ -220,18 +237,18 @@ KUWO_TRACK_CACHE_MAX_SIZE_MB=1024
 - 两个值都设为 `0` 时，不做自动清理
 - 单个歌曲文件下载上限为 `512 MiB`，超限会停止下载并清理临时文件
 - 下载和封面请求禁用 HTTP 内容压缩，压缩响应会被拒绝，避免解压后超出资源限额
-- 缓存路径必须位于插件缓存目录中，清理时跳过符号链接；下载取消或失败时清理 `.part` 文件
-- `.mflac` 解密在线程中执行；取消时先等待原生任务结束，再释放文件操作锁并清理临时文件
+- 缓存路径必须位于插件缓存目录中，清理时跳过符号链接；下载取消或失败时清理 `.part` 文件；文件发送/上传期间会被锁定保护，不会被并发缓存清理误删
+- `.mflac` / `.mgg` 解密在线程中执行；取消时先等待原生任务结束，再释放文件操作锁并清理临时文件
 
-`.mflac` 流程：
+`.mflac` / `.mgg` 流程：
 
-1. 下载原始 `.mflac`
+1. 下载原始 `.mflac` / `.mgg`
 2. 使用 Kuwo 返回的 `ekey`
 3. 提取 QMC 原始密钥
 4. 推导最终 QMCv2 密钥
-5. 本地解密为 `.flac`
+5. 本地解密为 `.flac` / `.ogg`
 6. 发送解密后的文件
-7. 删除中间 `.mflac`
+7. 删除中间加密文件
 
 ## 反馈问题
 

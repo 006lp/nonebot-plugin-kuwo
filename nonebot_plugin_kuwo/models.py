@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import re
+
+from nonebot import logger
 from nonebot.compat import field_validator
 from pydantic import BaseModel, Field
 
-from .utils import normalize_musicrid, strip_url_query
+from .utils import (
+    normalize_musicrid,
+    sanitize_optional_http_url,
+    strip_url_query,
+    validate_http_url,
+)
 
 SEARCH_COVER_BASE_URL = "http://img1.kwcdn.kuwo.cn/star/albumcover/"
+_UNSAFE_COVER_PATH_RE = re.compile(r"[\s\x00-\x1f\\]")
 
 
 class KuwoSearchSong(BaseModel):
@@ -27,7 +36,17 @@ class KuwoSearchSong(BaseModel):
     def normalize_cover_path(cls, value: str | None) -> str:
         if value is None:
             return ""
-        return value.strip()
+        normalized = value.strip()
+        if not normalized:
+            return ""
+        if (
+            "://" in normalized
+            or _UNSAFE_COVER_PATH_RE.search(normalized)
+            or ".." in normalized.split("/")
+        ):
+            logger.warning("Ignoring unsafe search cover path: {}", normalized)
+            return ""
+        return normalized
 
     @property
     def song_id(self) -> str:
@@ -53,6 +72,13 @@ class KuwoTrackLinkData(BaseModel):
     rid: int
     url: str
 
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        normalized = value.strip()
+        validate_http_url(strip_url_query(normalized))
+        return normalized
+
     @property
     def direct_url(self) -> str:
         return strip_url_query(self.url)
@@ -74,10 +100,7 @@ class KuwoTrackDetail(BaseModel):
     @field_validator("cover_url", mode="before")
     @classmethod
     def normalize_cover_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cover_url = value.strip()
-        return cover_url or None
+        return sanitize_optional_http_url(value)
 
 
 class KuwoTrackDetailResponse(BaseModel):
@@ -95,6 +118,16 @@ class KuwoTrackResource(BaseModel):
     duration: int
     direct_url: str
     cover_url: str | None = None
+
+    @field_validator("direct_url")
+    @classmethod
+    def validate_direct_url(cls, value: str) -> str:
+        return validate_http_url(value)
+
+    @field_validator("cover_url", mode="before")
+    @classmethod
+    def normalize_cover_url(cls, value: str | None) -> str | None:
+        return sanitize_optional_http_url(value)
 
 
 class KuwoDetailedTrackResource(KuwoTrackResource):

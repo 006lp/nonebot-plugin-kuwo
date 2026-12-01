@@ -77,3 +77,37 @@ def test_format_track_text() -> None:
         "ekey：sample-ekey\n"
         "直链：http://example.com/song.flac"
     )
+
+
+def test_build_track_message_rejects_non_http_direct_url() -> None:
+    utils_module = import_utils_module()
+    config_module = import_config_module()
+
+    with pytest.raises(ValueError, match="unsupported http url"):
+        utils_module.build_track_message(
+            render_mode=config_module.TrackRenderMode.RECORD,
+            rid="553152678",
+            quality=config_module.KuwoQuality.STANDARD,
+            bitrate=128,
+            duration=182,
+            direct_url="file:///etc/passwd",
+        )
+
+
+def test_build_track_message_drops_non_http_cover_url() -> None:
+    utils_module = import_utils_module()
+    config_module = import_config_module()
+
+    result = utils_module.build_track_message(
+        render_mode=config_module.TrackRenderMode.TEXT,
+        rid="553152678",
+        quality=config_module.KuwoQuality.STANDARD,
+        bitrate=128,
+        duration=182,
+        direct_url="http://example.com/song.mp3",
+        cover_url="file:///etc/passwd",
+        title="Morning",
+    )
+
+    assert isinstance(result, str)
+    assert "http://example.com/song.mp3" in result
