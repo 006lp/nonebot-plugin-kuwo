@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.4 - 2026-12-02
 
 - 新增 Milky 协议（`nonebot-adapter-milky`）Alconna 兼容支持，运行时保持零适配器强依赖：
   - 新增可选配置 `KUWO_MILKY_MUSIC_SIGN_URL`（兼容 NapCat / LLBot 通用 `musicSignUrl` POST JSON 规范，不内置第三方地址、不走 `KUWO_TRACK_PROXY_URL`，并对日志中的凭据和查询参数脱敏）
